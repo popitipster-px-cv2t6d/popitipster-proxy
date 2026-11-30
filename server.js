@@ -20,7 +20,10 @@ const ROUTES = [
   { re: new RegExp("^/basketball/api/v2/events/\\?league=2&status=(finished|scheduled)&date_from=[0-9-]{10}(&date_to=[0-9-]{10})?&limit=\\d{1,3}(&offset=\\d{1,4})?$"), ttl: 600 },
   { re: new RegExp("^/basketball/api/v2/predictions/\\?league=2&limit=\\d{1,3}$"), ttl: 600 },
   { re: new RegExp("^/basketball/api/v2/standings/\\?league=2$"), ttl: 1800 },
-  { re: new RegExp("^/img/team/" + num + "/$"), ttl: 86400, img: true }
+  { re: new RegExp("^/img/team/" + num + "/$"), ttl: 86400, img: true },
+  { re: /^\/v35\/5d\/fixtures\/(\d{9,11})\/(\d{9,11})$/, ttl: 21600, fd5: "fixtures" },
+  { re: /^\/v35\/5d\/odds\/(\d{9,12})$/, ttl: 21600, fd5: "odds" },
+  { re: /^\/v35\/5d\/table\/(\d{9,11})\/(card|corner)$/, ttl: 86400, fd5: "table" }
 ];
 const cache = new Map(); // url -> {t, code, type, body}
 const hits = new Map();  // ip -> [count, windowStart]
