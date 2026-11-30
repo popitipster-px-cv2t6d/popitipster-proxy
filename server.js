@@ -1,6 +1,9 @@
 // POPITIPSTER proxy: solo sirve lo que la app muestra. La clave vive en variables de entorno.
 const http = require("http"), https = require("https");
-const KEY = process.env.BSD_KEY || "", APP = process.env.APP_TOKEN || "";
+const KEY = process.env.BSD_KEY || "", APP = process.env.APP_TOKEN || "", FD5 = process.env.FD5_KEY || "";
+const FD5_HOST = "api.5dollarfootballapi.com";
+const FD5_LEAGUES = { "4212821298":1, "4160026622":1, "3405541143":1, "686337048":1, "3614399544":1 };
+const fd5log = []; // marcas de tiempo de llamadas upstream a 5d (tope de seguridad)
 const HOST = "sports.bzzoiro.com";
 const OK_ORIGIN = /^(null|file:\/\/|https:\/\/popitipster-app\.surge\.sh|https:\/\/popitipster-px-cv2t6d\.github\.io)$/;
 const num = "\\d{1,9}";
@@ -30,11 +33,13 @@ function send(res, code, type, body, extra) {
   res.writeHead(code, Object.assign({ "Content-Type": type, "Cache-Control": "no-store" }, extra || {}));
   res.end(body);
 }
-function upstream(path, img) {
+function upstream(path, img, fd5path) {
   return new Promise((ok, ko) => {
     const h = { "User-Agent": "POPITIPSTER-proxy/1.0", Accept: img ? "image/*" : "application/json" };
-    if (!img) h.Authorization = "Token " + KEY;
-    const rq = https.request({ host: HOST, path, method: "GET", headers: h, timeout: 12000 }, (r) => {
+    let host = HOST;
+    if (fd5path) { host = FD5_HOST; path = fd5path; h.Authorization = "Bearer " + FD5; }
+    else if (!img) h.Authorization = "Token " + KEY;
+    const rq = https.request({ host, path, method: "GET", headers: h, timeout: 12000 }, (r) => {
       const ch = []; r.on("data", (c) => ch.push(c));
       r.on("end", () => ok({ code: r.statusCode, type: r.headers["content-type"] || "application/json", body: Buffer.concat(ch) }));
     });
@@ -57,10 +62,31 @@ http.createServer(async (req, res) => {
   if (!route) return send(res, 404, "text/plain", "no");
   if (!route.img && (!APP || req.headers["x-popi"] !== APP)) return send(res, 403, "text/plain", "no");
   if (!route.img && req.headers.origin && !OK_ORIGIN.test(req.headers.origin)) return send(res, 403, "text/plain", "no");
+  let fd5path = null;
+  if (route.fd5) {
+    if (!FD5) return send(res, 503, "text/plain", "fd5 no configurado");
+    const m = req.url.match(route.re);
+    if (route.fd5 === "fixtures") {
+      if (!FD5_LEAGUES[m[1]]) return send(res, 404, "text/plain", "liga fuera del plan");
+      fd5path = "/v1/leagues/" + m[1] + "/fixtures?start_time=" + m[2] + "&per_page=50&order=asc";
+    } else if (route.fd5 === "odds") {
+      fd5path = "/v1/fixtures/" + m[1] + "/odds";
+      while (fd5log.length && now - fd5log[0] > 3600000) fd5log.shift();
+      if (fd5log.length >= 45) {
+        const st = cache.get(req.url);
+        if (st) return send(res, st.code, st.type, st.body, { "X-Cache": "STALE" });
+        return send(res, 429, "text/plain", "limite de cuotas por hora, reintenta mas tarde");
+      }
+    } else if (route.fd5 === "table") {
+      if (!FD5_LEAGUES[m[1]]) return send(res, 404, "text/plain", "liga fuera del plan");
+      fd5path = "/v1/standings?league=" + m[1] + "&type=" + m[2];
+    }
+  }
   const c = cache.get(req.url);
   if (c && now - c.t < route.ttl * 1000) return send(res, c.code, c.type, c.body, { "X-Cache": "HIT", "Cache-Control": route.img ? "public, max-age=86400" : "no-store" });
   try {
-    const u = await upstream(req.url, route.img);
+    const u = await upstream(req.url, route.img, fd5path);
+    if (fd5path && route.fd5 === "odds") fd5log.push(now);
     if (!route.img && u.code === 200) { try { const j = JSON.parse(u.body); j._popi = { fetched_at: new Date().toISOString(), cache_ttl_seconds: route.ttl }; u.body = Buffer.from(JSON.stringify(j)); } catch(e) {} }
     if (u.code === 200) { if (cache.size > 800) cache.clear(); cache.set(req.url, { t: now, code: 200, type: u.type, body: u.body }); }
     else if (c) return send(res, c.code, c.type, c.body, { "X-Cache": "STALE" });
