@@ -1,9 +1,12 @@
 // POPITIPSTER proxy: solo sirve lo que la app muestra. La clave vive en variables de entorno.
 const http = require("http"), https = require("https");
-const KEY = process.env.BSD_KEY || "", APP = process.env.APP_TOKEN || "", FD5 = process.env.FD5_KEY || "";
+const KEY = process.env.BSD_KEY || "", APP = process.env.APP_TOKEN || "", FD5 = process.env.FD5_KEY || "", AF = process.env.AF_KEY || "";
 const FD5_HOST = "api.5dollarfootballapi.com";
 const FD5_LEAGUES = { "4212821298":1, "4160026622":1, "3405541143":1, "686337048":1, "3614399544":1 };
 const fd5log = []; // marcas de tiempo de llamadas upstream a 5d (tope de seguridad)
+const AF_HOST = "v3.football.api-sports.io";
+const AF_DAILY = 80; // tope de seguridad sobre las 100/dia del plan gratis
+const aflog = []; // marcas de tiempo de llamadas upstream a API-Football
 const HOST = "sports.bzzoiro.com";
 const OK_ORIGIN = /^(null|file:\/\/|https:\/\/popitipster-app\.surge\.sh|https:\/\/popitipster-px-cv2t6d\.github\.io)$/;
 const num = "\\d{1,9}";
@@ -23,7 +26,14 @@ const ROUTES = [
   { re: new RegExp("^/img/team/" + num + "/$"), ttl: 86400, img: true },
   { re: /^\/v35\/5d\/fixtures\/(\d{9,11})\/(\d{9,11})$/, ttl: 21600, fd5: "fixtures" },
   { re: /^\/v35\/5d\/odds\/(\d{9,12})$/, ttl: 21600, fd5: "odds" },
-  { re: /^\/v35\/5d\/table\/(\d{9,11})\/(card|corner)$/, ttl: 86400, fd5: "table" }
+  { re: /^\/v35\/5d\/table\/(\d{9,11})\/(card|corner)$/, ttl: 86400, fd5: "table" },
+  { re: /^\/v35\/af\/fixtures\/(\d{1,4})\/(\d{4})\/(\d{4}-\d{2}-\d{2})$/, ttl: 21600, af: "fixtures" },
+  { re: /^\/v35\/af\/fixture\/(\d{1,10})$/, ttl: 21600, af: "fixture" },
+  { re: /^\/v35\/af\/lineups\/(\d{1,10})$/, ttl: 21600, af: "lineups" },
+  { re: /^\/v35\/af\/injuries\/(\d{1,10})$/, ttl: 21600, af: "injuries" },
+  { re: /^\/v35\/af\/injuryleague\/(\d{1,4})\/(\d{4})$/, ttl: 86400, af: "injuryleague" },
+  { re: /^\/v35\/af\/squad\/(\d{1,10})$/, ttl: 86400, af: "squad" },
+  { re: /^\/v35\/af\/topscorers\/(\d{1,4})\/(\d{4})$/, ttl: 86400, af: "topscorers" }
 ];
 const cache = new Map(); // url -> {t, code, type, body}
 const hits = new Map();  // ip -> [count, windowStart]
@@ -36,11 +46,12 @@ function send(res, code, type, body, extra) {
   res.writeHead(code, Object.assign({ "Content-Type": type, "Cache-Control": "no-store" }, extra || {}));
   res.end(body);
 }
-function upstream(path, img, fd5path) {
+function upstream(path, img, fd5path, afpath) {
   return new Promise((ok, ko) => {
     const h = { "User-Agent": "POPITIPSTER-proxy/1.0", Accept: img ? "image/*" : "application/json" };
     let host = HOST;
-    if (fd5path) { host = FD5_HOST; path = fd5path; h.Authorization = "Bearer " + FD5; }
+    if (afpath) { host = AF_HOST; path = afpath; h["x-apisports-key"] = AF; }
+    else if (fd5path) { host = FD5_HOST; path = fd5path; h.Authorization = "Bearer " + FD5; }
     else if (!img) h.Authorization = "Token " + KEY;
     const rq = https.request({ host, path, method: "GET", headers: h, timeout: 12000 }, (r) => {
       const ch = []; r.on("data", (c) => ch.push(c));
@@ -65,7 +76,24 @@ http.createServer(async (req, res) => {
   if (!route) return send(res, 404, "text/plain", "no");
   if (!route.img && (!APP || req.headers["x-popi"] !== APP)) return send(res, 403, "text/plain", "no");
   if (!route.img && req.headers.origin && !OK_ORIGIN.test(req.headers.origin)) return send(res, 403, "text/plain", "no");
-  let fd5path = null;
+  let fd5path = null, afpath = null;
+  if (route.af) {
+    if (!AF) return send(res, 503, "text/plain", "af no configurado");
+    const m = req.url.match(route.re);
+    while (aflog.length && now - aflog[0] > 86400000) aflog.shift();
+    if (aflog.length >= AF_DAILY) {
+      const st = cache.get(req.url);
+      if (st) return send(res, st.code, st.type, st.body, { "X-Cache": "STALE" });
+      return send(res, 429, "text/plain", "limite diario api-football, reintenta manana");
+    }
+    if (route.af === "fixtures") afpath = "/fixtures?league=" + m[1] + "&season=" + m[2] + "&date=" + m[3];
+    else if (route.af === "fixture") afpath = "/fixtures?id=" + m[1];
+    else if (route.af === "lineups") afpath = "/fixtures/lineups?fixture=" + m[1];
+    else if (route.af === "injuries") afpath = "/injuries?fixture=" + m[1];
+    else if (route.af === "injuryleague") afpath = "/injuries?league=" + m[1] + "&season=" + m[2];
+    else if (route.af === "squad") afpath = "/players/squads?team=" + m[1];
+    else if (route.af === "topscorers") afpath = "/players/topscorers?league=" + m[1] + "&season=" + m[2];
+  }
   if (route.fd5) {
     if (!FD5) return send(res, 503, "text/plain", "fd5 no configurado");
     const m = req.url.match(route.re);
@@ -88,8 +116,9 @@ http.createServer(async (req, res) => {
   const c = cache.get(req.url);
   if (c && now - c.t < route.ttl * 1000) return send(res, c.code, c.type, c.body, { "X-Cache": "HIT", "Cache-Control": route.img ? "public, max-age=86400" : "no-store" });
   try {
-    const u = await upstream(req.url, route.img, fd5path);
+    const u = await upstream(req.url, route.img, fd5path, afpath);
     if (fd5path && route.fd5 === "odds") fd5log.push(now);
+    if (afpath) aflog.push(now);
     if (!route.img && u.code === 200) { try { const j = JSON.parse(u.body); j._popi = { fetched_at: new Date().toISOString(), cache_ttl_seconds: route.ttl }; u.body = Buffer.from(JSON.stringify(j)); } catch(e) {} }
     if (u.code === 200) { if (cache.size > 800) cache.clear(); cache.set(req.url, { t: now, code: 200, type: u.type, body: u.body }); }
     else if (c) return send(res, c.code, c.type, c.body, { "X-Cache": "STALE" });
