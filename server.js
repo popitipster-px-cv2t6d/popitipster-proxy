@@ -7,10 +7,15 @@ const fd5log = []; // marcas de tiempo de llamadas upstream a 5d (tope de seguri
 const AF_HOST = "v3.football.api-sports.io";
 const AF_DAILY = 80; // tope de seguridad sobre las 100/dia del plan gratis
 const aflog = []; // marcas de tiempo de llamadas upstream a API-Football
-const HOST = "sports.bzzoiro.com";
+const HOST = process.env.UP_HOST || "sports.bzzoiro.com";
+const UP_PORT = process.env.UP_PORT ? +process.env.UP_PORT : null, UP_HTTP = process.env.UP_PROTO === "http";
+const MAXC = +(process.env.UP_CONC || 4);   // consultas simultaneas a la fuente (global)
+const IP_LIMIT = +(process.env.IP_LIMIT || 400); // por IP y minuto (antes 120; los aciertos de cache ya no cuestan a la fuente)
+const CACHE_MAX = 3000;
 const OK_ORIGIN = /^(null|file:\/\/|https:\/\/popitipster-app\.surge\.sh|https:\/\/popitipster-px-cv2t6d\.github\.io)$/;
 const num = "\\d{1,9}";
 const ROUTES = [
+  { re: /^\/v39\/teamform\/(\d{1,9})$/, ttl: 1800, teamform: true },
   { re: /^\/api\/v2\/events\/live\/$/, ttl: 30 },
   { re: new RegExp("^/api/v2/events/" + num + "/$"), ttl: 30 },
   { re: new RegExp("^/api/v2/events/" + num + "/incidents/$"), ttl: 300 },
@@ -53,29 +58,136 @@ function upstream(path, img, fd5path, afpath) {
     if (afpath) { host = AF_HOST; path = afpath; h["x-apisports-key"] = AF; }
     else if (fd5path) { host = FD5_HOST; path = fd5path; h.Authorization = "Bearer " + FD5; }
     else if (!img) h.Authorization = "Token " + KEY;
-    const rq = https.request({ host, path, method: "GET", headers: h, timeout: 12000 }, (r) => {
+    const lib = UP_HTTP && host === HOST ? http : https;
+    const rq = lib.request({ host, port: host === HOST ? UP_PORT || undefined : undefined, path, method: "GET", headers: h, timeout: 12000 }, (r) => {
       const ch = []; r.on("data", (c) => ch.push(c));
-      r.on("end", () => ok({ code: r.statusCode, type: r.headers["content-type"] || "application/json", body: Buffer.concat(ch) }));
+      r.on("end", () => ok({ code: r.statusCode, type: r.headers["content-type"] || "application/json", body: Buffer.concat(ch), retry: +r.headers["retry-after"] || 0 }));
     });
     rq.on("timeout", () => rq.destroy(new Error("timeout")));
     rq.on("error", ko); rq.end();
   });
+}
+
+// ---- v39b: cola global, deduplicacion y cache compartida ----
+const inflight = new Map(); // clave -> Promise (misma consulta a la vez = una sola a la fuente)
+let active = 0, pausedUntil = 0; const waitq = [];
+const stat = { up: 0, hit: 0, dedup: 0, r429: 0, stale: 0 };
+function slot() { return new Promise((ok) => { waitq.push(ok); pump(); }); }
+let pumpTimer = null;
+function pump() {
+  if (Date.now() < pausedUntil) { if (!pumpTimer) pumpTimer = setTimeout(() => { pumpTimer = null; pump(); }, pausedUntil - Date.now() + 20); return; }
+  while (active < MAXC && waitq.length) { active++; waitq.shift()(); }
+}
+function release() { active--; pump(); }
+function setCache(url, entry) {
+  if (cache.size >= CACHE_MAX) { const k = cache.keys().next().value; cache.delete(k); }
+  cache.delete(url); cache.set(url, entry);
+}
+// consulta a la fuente: pasa por la cola global; si la fuente da 429 se pausa TODO el trafico a la fuente y se reintenta (3 veces)
+async function bsd(path, img, fd5path, afpath) {
+  await slot();
+  try {
+    for (let n = 0; ; n++) {
+      stat.up++;
+      const u = await upstream(path, img, fd5path, afpath);
+      if (u.code !== 429 || n >= 3) return u;
+      stat.r429++;
+      const w = Math.min(u.retry ? u.retry * 1000 : 1500 * (n + 1), 8000);
+      pausedUntil = Math.max(pausedUntil, Date.now() + w);
+      await new Promise((r) => setTimeout(r, w));
+    }
+  } finally { release(); }
+}
+function fetchShared(key, fn) {
+  if (inflight.has(key)) { stat.dedup++; return inflight.get(key); }
+  const p = fn().finally(() => inflight.delete(key));
+  inflight.set(key, p); return p;
+}
+// TTL real de una respuesta: las estadisticas de un partido que ya tienen datos no cambian (24 h); sin datos se miran de nuevo en 10 min
+const finished = new Set(); // ids de partidos vistos en listas status=finished (solo esos pueden cachearse 24 h)
+function noteFinished(url, u) {
+  if (u.code !== 200 || url.indexOf("status=finished") < 0) return;
+  try { (JSON.parse(u.body).results || []).forEach((e) => { if (e && e.id && e.status === "finished" || (e && e.id && e.home_score != null && e.period === "FT")) finished.add(e.id); }); if (finished.size > 20000) finished.clear(); } catch (e) {}
+}
+function ttlFor(route, url, u) {
+  const m = url.match(/\/events\/(\d+)\/stats\/$/);
+  if (m) {
+    // partido ya finalizado y con datos: no cambia (24 h). Directo o programado: como antes (5 min). Finalizado sin datos: 10 min.
+    if (!finished.has(+m[1])) return route.ttl;
+    try { const j = JSON.parse(u.body); const s = j.stats && j.stats.home; return s && s.total_shots != null ? 86400 : 600; } catch (e) { return 600; }
+  }
+  return route.ttl;
+}
+async function getCached(url, route) {
+  const now = Date.now(), c = cache.get(url);
+  if (c && now - c.t < c.ttl * 1000) { stat.hit++; return { u: c, cache: "HIT" }; }
+  try {
+    const u = await fetchShared(url, () => bsd(url, route.img, null, null));
+    if (u.code === 200) {
+      noteFinished(url, u);
+      if (!route.img) { try { const j = JSON.parse(u.body); j._popi = { fetched_at: new Date().toISOString(), cache_ttl_seconds: route.ttl }; u.body = Buffer.from(JSON.stringify(j)); } catch (e) {} }
+      setCache(url, { t: Date.now(), ttl: ttlFor(route, url, u), code: 200, type: u.type, body: u.body });
+      return { u, cache: "MISS" };
+    }
+    if (c) { stat.stale++; return { u: c, cache: "STALE" }; }
+    return { u, cache: "MISS" };
+  } catch (err) {
+    if (c) { stat.stale++; return { u: c, cache: "STALE" }; }
+    throw err;
+  }
+}
+// forma de un equipo ya calculada en el servidor: lista de partidos + estadisticas de los 14 mas recientes (misma muestra que antes)
+async function teamForm(tid, TF) {
+  const lr = { re: null, ttl: 600 }, sr = { re: null, ttl: 600 };
+  const L = await getCached("/api/v2/events/?team_id=" + tid + "&status=finished&limit=20", lr);
+  if (L.u.code !== 200) return { err: L.u.code };
+  let ev = []; try { ev = JSON.parse(L.u.body).results || []; } catch (e) { return { err: 502 }; }
+  ev.sort((a, b) => (a.event_date < b.event_date ? 1 : -1));
+  const events = ev.map((e) => ({ id: e.id, event_date: e.event_date, home_team_id: e.home_team_id, away_team_id: e.away_team_id, home_team: e.home_team, away_team: e.away_team, home_score: e.home_score, away_score: e.away_score }));
+  const stats = {}; let failed = 0;
+  for (const e of events.slice(0, 14)) {
+    try {
+      const S = await getCached("/api/v2/events/" + e.id + "/stats/", sr);
+      if (S.u.code !== 200) { failed++; continue; }
+      const s = JSON.parse(S.u.body).stats, g = (x) => (x ? { sh: x.total_shots, sot: x.shots_on_target, yc: x.yellow_cards, rc: x.red_cards, co: x.corner_kicks } : null);
+      const r = { h: g(s.home), a: g(s.away) };
+      stats[e.id] = !r.h || r.h.sh == null ? null : r; // null = la fuente no tiene estadisticas de ese partido
+    } catch (x) { failed++; }
+  }
+  return { tid: +tid, events, stats, failed, _popi: { fetched_at: new Date().toISOString(), sample: Math.min(14, events.length) } };
 }
 http.createServer(async (req, res) => {
   const origin = req.headers.origin;
   cors(res, origin);
   if (req.method === "OPTIONS") return send(res, 204, "text/plain", "");
   if (req.url === "/health") return send(res, 200, "text/plain", "ok");
+  if (req.url === "/stats-proxy" && APP && req.headers["x-popi"] === APP) return send(res, 200, "application/json", JSON.stringify(Object.assign({ cache: cache.size, active, queued: waitq.length }, stat)));
   if (req.method !== "GET") return send(res, 405, "text/plain", "no");
   const ip = (req.headers["x-forwarded-for"] || req.socket.remoteAddress || "").split(",")[0].trim();
   const now = Date.now(), e = hits.get(ip) || [0, now];
   if (now - e[1] > 60000) { e[0] = 0; e[1] = now; }
-  if (++e[0] > 120) { hits.set(ip, e); return send(res, 429, "text/plain", "demasiadas peticiones"); }
+  if (++e[0] > IP_LIMIT) { hits.set(ip, e); return send(res, 429, "text/plain", "demasiadas peticiones"); }
   hits.set(ip, e); if (hits.size > 5000) hits.clear();
   const route = ROUTES.find((r) => r.re.test(req.url));
   if (!route) return send(res, 404, "text/plain", "no");
   if (!route.img && (!APP || req.headers["x-popi"] !== APP)) return send(res, 403, "text/plain", "no");
   if (!route.img && req.headers.origin && !OK_ORIGIN.test(req.headers.origin)) return send(res, 403, "text/plain", "no");
+  if (route.teamform) {
+    const tid = req.url.match(route.re)[1], key = req.url;
+    const c0 = cache.get(key);
+    if (c0 && Date.now() - c0.t < route.ttl * 1000) { stat.hit++; return send(res, 200, "application/json", c0.body, { "X-Cache": "HIT" }); }
+    try {
+      const r = await fetchShared(key, () => teamForm(tid));
+      if (r.err) { if (c0) return send(res, 200, "application/json", c0.body, { "X-Cache": "STALE" }); return send(res, r.err, "text/plain", "fuente: " + r.err); }
+      const body = Buffer.from(JSON.stringify(r));
+      // si faltaron consultas por fallo, se guarda poco rato para volver a intentar
+      setCache(key, { t: Date.now(), ttl: r.failed ? 60 : route.ttl, code: 200, type: "application/json", body });
+      return send(res, 200, "application/json", body, { "X-Cache": "MISS" });
+    } catch (err) {
+      if (c0) return send(res, 200, "application/json", c0.body, { "X-Cache": "STALE" });
+      return send(res, 502, "text/plain", "upstream: " + err.message);
+    }
+  }
   let fd5path = null, afpath = null;
   if (route.af) {
     if (!AF) return send(res, 503, "text/plain", "af no configurado");
@@ -112,6 +224,12 @@ http.createServer(async (req, res) => {
       if (!FD5_LEAGUES[m[1]]) return send(res, 404, "text/plain", "liga fuera del plan");
       fd5path = "/v1/standings?league=" + m[1] + "&type=" + m[2];
     }
+  }
+  if (!route.fd5 && !route.af) {
+    try {
+      const g = await getCached(req.url, route);
+      return send(res, g.u.code, g.u.type, g.u.body, { "X-Cache": g.cache, "Cache-Control": route.img ? "public, max-age=86400" : "no-store" });
+    } catch (err) { return send(res, 502, "text/plain", "upstream: " + err.message); }
   }
   const c = cache.get(req.url);
   if (c && now - c.t < route.ttl * 1000) return send(res, c.code, c.type, c.body, { "X-Cache": "HIT", "Cache-Control": route.img ? "public, max-age=86400" : "no-store" });
