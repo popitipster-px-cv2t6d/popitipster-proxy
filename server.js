@@ -1,6 +1,6 @@
 // POPITIPSTER proxy: solo sirve lo que la app muestra. La clave vive en variables de entorno.
 const http = require("http"), https = require("https");
-const KEY = process.env.BSD_KEY || "", APP = process.env.APP_TOKEN || "", FD5 = process.env.FD5_KEY || "", AF = process.env.AF_KEY || "";
+const KEY = process.env.BSD_KEY || "", APP = process.env.APP_TOKEN || "", FD5 = process.env.FD5_KEY || "", AF = process.env.AF_KEY || "", GOAL = process.env.GOAL_KEY || "";
 const FD5_HOST = "api.5dollarfootballapi.com";
 const FD5_LEAGUES = { "4212821298":1, "4160026622":1, "3405541143":1, "686337048":1, "3614399544":1 };
 const fd5log = []; // marcas de tiempo de llamadas upstream a 5d (tope de seguridad)
@@ -156,6 +156,75 @@ async function teamForm(tid, TF) {
   }
   return { tid: +tid, events, stats, failed, _popi: { fetched_at: new Date().toISOString(), sample: Math.min(14, events.length) } };
 }
+
+// ---- v45: GOAL API (Jamaica, Aruba, Copa de Uruguay, Paulista sub-20). La clave vive en GOAL_KEY, nunca llega a la app. Aditivo: no toca nada anterior.
+const GOAL_HOST = "api.goal-api.com";
+const GOAL_LEAGUES = [
+  { k: "jam", id: "cmr77dxek00v3rx06sid7w3j7", name: "Jamaica Premier League", official: true },
+  { k: "aru", id: "cmr77dx6p00rgrx06q15zhiln", name: "Aruba Division di Honor" },
+  { k: "uru", id: "cmr77dwyu00otrx0642eyfq32", name: "Copa de Uruguay" },
+  { k: "pau", id: "cmr77dvwz00durx06lfosi8mf", name: "Paulista sub-20" }
+];
+const goallog = []; // tope de seguridad: llamadas a GOAL por hora
+function goalGet(path) {
+  return new Promise((ok, ko) => {
+    const now = Date.now();
+    while (goallog.length && now - goallog[0] > 3600000) goallog.shift();
+    if (goallog.length >= 120) return ko(new Error("tope por hora"));
+    goallog.push(now);
+    const rq = https.request({ host: GOAL_HOST, path: "/v1" + path, method: "GET", headers: { Authorization: "Bearer " + GOAL, Accept: "application/json", "User-Agent": "POPITIPSTER-proxy/1.0" }, timeout: 15000 }, (r) => {
+      const ch = []; r.on("data", (c) => ch.push(c));
+      r.on("end", () => { try { ok(JSON.parse(Buffer.concat(ch).toString())); } catch (e) { ko(new Error("json " + r.statusCode)); } });
+    });
+    rq.on("timeout", () => rq.destroy(new Error("timeout"))); rq.on("error", ko); rq.end();
+  });
+}
+async function goalPages(path) {
+  let out = [], off = 0;
+  for (let n = 0; n < 8; n++) {
+    const d = await goalGet(path + (path.indexOf("?") < 0 ? "?" : "&") + "limit=100&offset=" + off);
+    if (!d.success) throw new Error("goal " + (d.code || ""));
+    out = out.concat(d.data || []);
+    if (!d.pagination || !d.pagination.hasMore) break;
+    off += 100;
+  }
+  return out;
+}
+async function goalLeague(L) {
+  const [sched, fin] = await Promise.all([goalPages("/leagues/" + L.id + "/fixtures?status=SCHEDULED"), goalPages("/leagues/" + L.id + "/fixtures?status=FINISHED")]);
+  const now = Date.now();
+  fin.sort((a, b) => (a.kickoffUtc < b.kickoffUtc ? 1 : -1)); // mas reciente primero
+  const season = fin.length ? fin[0].leagueYear : null;
+  const num = (x) => (x == null || x === "" ? null : +x);
+  const form = {}, st = {};
+  fin.forEach((f) => {
+    const hs = num(f.homeTeamScore), as = num(f.awayTeamScore); if (hs == null || as == null) return;
+    [[f.homeTeamId, hs, as], [f.awayTeamId, as, hs]].forEach((z) => {
+      const r = hs === as ? "D" : z[1] > z[2] ? "W" : "L";
+      if (!form[z[0]]) form[z[0]] = ""; if (form[z[0]].length < 5) form[z[0]] += r;
+      if (f.leagueYear === season) {
+        const t = st[z[0]] || (st[z[0]] = { gamesPlayed: 0, pointsFor: 0, pointsAgainst: 0, wins: 0, ties: 0, losses: 0 });
+        t.gamesPlayed++; t.pointsFor += z[1]; t.pointsAgainst += z[2]; if (r === "W") t.wins++; else if (r === "D") t.ties++; else t.losses++;
+      }
+    });
+  });
+  let table = null;
+  if (L.official) {
+    try { const d = await goalGet("/leagues/" + L.id + "/standings"); if (d.success && d.data && d.data.length) { table = {}; d.data.forEach((r) => { table[r.teamId] = +r.overallLeaguePosition; }); } } catch (e) {}
+  }
+  if (table) Object.keys(st).forEach((id) => { if (table[id]) st[id].rank = table[id]; });
+  const ev = (f) => ({ id: f.id, t: f.kickoffUtc, s: f.matchStatus, hs: num(f.homeTeamScore), as: num(f.awayTeamScore), rd: f.matchRound, stg: f.stageName,
+    h: { id: f.homeTeamId, n: f.homeTeamName, b: f.teamHomeBadge }, a: { id: f.awayTeamId, n: f.awayTeamName, b: f.teamAwayBadge } });
+  const keep = sched.filter((f) => { const t = Date.parse(f.kickoffUtc); return t > now - 36e5 * 6 && t < now + 15 * 864e5; }).map(ev);
+  const rec = fin.filter((f) => Date.parse(f.kickoffUtc) > now - 7 * 864e5).map(ev);
+  return { k: L.k, name: L.name, season, events: keep.concat(rec), form, stats: st, official_table: !!table };
+}
+async function goalAll() {
+  const out = [];
+  for (const L of GOAL_LEAGUES) { try { out.push(await goalLeague(L)); } catch (e) { out.push({ k: L.k, name: L.name, err: String(e.message || e), events: [] }); } }
+  return { leagues: out, _popi: { fetched_at: new Date().toISOString(), source: "GOAL API" } };
+}
+let goalCache = null;
 http.createServer(async (req, res) => {
   const origin = req.headers.origin;
   cors(res, origin);
@@ -168,6 +237,22 @@ http.createServer(async (req, res) => {
   if (now - e[1] > 60000) { e[0] = 0; e[1] = now; }
   if (++e[0] > IP_LIMIT) { hits.set(ip, e); return send(res, 429, "text/plain", "demasiadas peticiones"); }
   hits.set(ip, e); if (hits.size > 5000) hits.clear();
+  if (req.url === "/v45/goal/all") {
+    if (!GOAL) return send(res, 503, "text/plain", "goal no configurado");
+    if (!APP || req.headers["x-popi"] !== APP) return send(res, 403, "text/plain", "no");
+    if (req.headers.origin && !OK_ORIGIN.test(req.headers.origin)) return send(res, 403, "text/plain", "no");
+    if (goalCache && Date.now() - goalCache.t < 1800 * 1000) return send(res, 200, "application/json", goalCache.body, { "X-Cache": "HIT" });
+    try {
+      const r = await fetchShared("goal-all", goalAll);
+      const body = Buffer.from(JSON.stringify(r));
+      const bad = r.leagues.some((l) => l.err);
+      goalCache = { t: bad ? Date.now() - 1740 * 1000 : Date.now(), body };
+      return send(res, 200, "application/json", body, { "X-Cache": "MISS" });
+    } catch (err) {
+      if (goalCache) return send(res, 200, "application/json", goalCache.body, { "X-Cache": "STALE" });
+      return send(res, 502, "text/plain", "upstream: " + err.message);
+    }
+  }
   const route = ROUTES.find((r) => r.re.test(req.url));
   if (!route) return send(res, 404, "text/plain", "no");
   if (!route.img && (!APP || req.headers["x-popi"] !== APP)) return send(res, 403, "text/plain", "no");
