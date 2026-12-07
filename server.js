@@ -1,7 +1,22 @@
 // POPITIPSTER proxy: solo sirve lo que la app muestra. La clave vive en variables de entorno.
 const http = require("http"), https = require("https");
 const KEY = process.env.BSD_KEY || "", APP = process.env.APP_TOKEN || "", FD5 = process.env.FD5_KEY || "", AF = process.env.AF_KEY || "", GOAL = process.env.GOAL_KEY || "";
+const STRIKER = process.env.STRIKER_KEY || ""; // v58: StrikerAPI (Liga MX: xG, alineaciones, stats reales)
 const FD5_HOST = "api.5dollarfootballapi.com";
+const SK_HOST = "mcp.strikerapi.com";
+const SK_MONTHLY = 400; // tope de seguridad sobre los 500 creditos/mes del plan gratis
+const sklog = []; // marcas de tiempo de llamadas upstream a StrikerAPI
+function skpost(tool, payload) {
+  return new Promise((ok, ko) => {
+    const data = Buffer.from(JSON.stringify(payload));
+    const rq = https.request({ host: SK_HOST, path: "/v1/" + tool, method: "POST", headers: { "content-type": "application/json", "x-api-key": STRIKER, "content-length": data.length }, timeout: 12000 }, (r) => {
+      const ch = []; r.on("data", (c) => ch.push(c));
+      r.on("end", () => ok({ code: r.statusCode, body: Buffer.concat(ch) }));
+    });
+    rq.on("timeout", () => rq.destroy(new Error("timeout")));
+    rq.on("error", ko); rq.write(data); rq.end();
+  });
+}
 const FD5_LEAGUES = { "4212821298":1, "4160026622":1, "3405541143":1, "686337048":1, "3614399544":1 };
 const fd5log = []; // marcas de tiempo de llamadas upstream a 5d (tope de seguridad)
 const AF_HOST = "v3.football.api-sports.io";
@@ -38,7 +53,10 @@ const ROUTES = [
   { re: /^\/v35\/af\/injuries\/(\d{1,10})$/, ttl: 21600, af: "injuries" },
   { re: /^\/v35\/af\/injuryleague\/(\d{1,4})\/(\d{4})$/, ttl: 86400, af: "injuryleague" },
   { re: /^\/v35\/af\/squad\/(\d{1,10})$/, ttl: 86400, af: "squad" },
-  { re: /^\/v35\/af\/topscorers\/(\d{1,4})\/(\d{4})$/, ttl: 86400, af: "topscorers" }
+  { re: /^\/v35\/af\/topscorers\/(\d{1,4})\/(\d{4})$/, ttl: 86400, af: "topscorers" },
+  { re: /^\/v58\/sk\/game\/(\d{5,12})$/, ttl: 1800, sk: "game" },
+  { re: /^\/v58\/sk\/lineups\/(\d{5,12})$/, ttl: 1800, sk: "lineups" },
+  { re: /^\/v58\/sk\/schedule\/(\d{1,2})$/, ttl: 3600, sk: "schedule" }
 ];
 const cache = new Map(); // url -> {t, code, type, body}
 const hits = new Map();  // ip -> [count, windowStart]
@@ -270,6 +288,34 @@ http.createServer(async (req, res) => {
       return send(res, 200, "application/json", body, { "X-Cache": "MISS" });
     } catch (err) {
       if (c0) return send(res, 200, "application/json", c0.body, { "X-Cache": "STALE" });
+      return send(res, 502, "text/plain", "upstream: " + err.message);
+    }
+  }
+  if (route.sk) {
+    if (!STRIKER) return send(res, 503, "text/plain", "striker no configurado");
+    const m = req.url.match(route.re);
+    while (sklog.length && now - sklog[0] > 2592000000) sklog.shift(); // ventana 30 dias
+    const cS = cache.get(req.url);
+    if (cS && now - cS.t < cS.ttl * 1000) { stat.hit++; return send(res, 200, "application/json", cS.body, { "X-Cache": "HIT" }); }
+    if (sklog.length >= SK_MONTHLY) {
+      if (cS) { stat.stale++; return send(res, 200, "application/json", cS.body, { "X-Cache": "STALE" }); }
+      return send(res, 429, "text/plain", "limite mensual striker, reintenta mas tarde");
+    }
+    const tool = route.sk === "game" ? "get_game" : route.sk === "lineups" ? "get_lineups" : "get_schedule";
+    const payload = route.sk === "schedule" ? { league: "ligamx", days: Math.min(+m[1] || 14, 30) } : { game_id: m[1], league: "ligamx" };
+    try {
+      const u = await fetchShared("sk:" + req.url, () => skpost(tool, payload));
+      if (u.code === 200) {
+        sklog.push(now);
+        let ttl = route.ttl;
+        try { const j = JSON.parse(u.body); if (j.data && j.data.game && j.data.game.status === "final") ttl = 86400; j._popi = { fetched_at: new Date().toISOString(), cache_ttl_seconds: ttl }; u.body = Buffer.from(JSON.stringify(j)); } catch (e) {}
+        setCache(req.url, { t: Date.now(), ttl, code: 200, type: "application/json", body: u.body });
+        return send(res, 200, "application/json", u.body, { "X-Cache": "MISS" });
+      }
+      if (cS) { stat.stale++; return send(res, 200, "application/json", cS.body, { "X-Cache": "STALE" }); }
+      return send(res, u.code || 502, "text/plain", "striker: " + u.code);
+    } catch (err) {
+      if (cS) { stat.stale++; return send(res, 200, "application/json", cS.body, { "X-Cache": "STALE" }); }
       return send(res, 502, "text/plain", "upstream: " + err.message);
     }
   }
