@@ -2,6 +2,8 @@
 const http = require("http"), https = require("https");
 const KEY = process.env.BSD_KEY || "", APP = process.env.APP_TOKEN || "", FD5 = process.env.FD5_KEY || "", AF = process.env.AF_KEY || "", GOAL = process.env.GOAL_KEY || "";
 const STRIKER = process.env.STRIKER_KEY || ""; // v58: StrikerAPI (Liga MX: xG, alineaciones, stats reales)
+const CF_TOKEN = process.env.CF_AI_TOKEN || "", CF_ACCT = "9268b67a4e48ed7d61f3f156f9832e98", CHAT_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast", CHAT_MAXTOK = 1024, CHAT_PER_MIN = 6, CHAT_PER_DAY = 40, CHAT_GLOBAL_DAY = 300;
+const chatHits = new Map(), chatDay = { n: 0, t: Date.now() };
 const FD5_HOST = "api.5dollarfootballapi.com";
 const SK_HOST = "mcp.strikerapi.com";
 const SK_MONTHLY = 400; // tope de seguridad sobre los 500 creditos/mes del plan gratis
@@ -246,6 +248,44 @@ let goalCache = null;
 http.createServer(async (req, res) => {
   const origin = req.headers.origin;
   cors(res, origin);
+  // v59: POST /chat -> Cloudflare Workers AI (modelo fijo, token solo en el servidor)
+  if (req.url === "/chat" || req.url === "/chat?") {
+    const hd = { "Access-Control-Allow-Headers": "X-Popi, Content-Type", "Access-Control-Allow-Methods": "POST, OPTIONS" };
+    if (req.method === "OPTIONS") { for (const k in hd) res.setHeader(k, hd[k]); return send(res, 204, "text/plain", ""); }
+    if (req.method !== "POST") return send(res, 405, "text/plain", "no");
+    for (const k in hd) res.setHeader(k, hd[k]);
+    if (!CF_TOKEN) return send(res, 503, "text/plain", "chat no configurado");
+    if (!APP || req.headers["x-popi"] !== APP) return send(res, 403, "text/plain", "no");
+    if (req.headers.origin && !OK_ORIGIN.test(req.headers.origin)) return send(res, 403, "text/plain", "no");
+    const cip = (req.headers["x-forwarded-for"] || req.socket.remoteAddress || "").split(",")[0].trim(), cn = Date.now();
+    const ce = chatHits.get(cip) || [0, cn, 0, cn];
+    if (cn - ce[1] > 60000) { ce[0] = 0; ce[1] = cn; }
+    if (cn - ce[3] > 86400000) { ce[2] = 0; ce[3] = cn; }
+    if (++ce[0] > CHAT_PER_MIN || ++ce[2] > CHAT_PER_DAY) { chatHits.set(cip, ce); return send(res, 429, "text/plain", "demasiadas peticiones de chat"); }
+    chatHits.set(cip, ce); if (chatHits.size > 5000) chatHits.clear();
+    if (chatDay.n >= CHAT_GLOBAL_DAY && Date.now() - chatDay.t < 86400000) return send(res, 429, "text/plain", "limite diario de chat");
+    if (Date.now() - chatDay.t >= 86400000) { chatDay.n = 0; chatDay.t = Date.now(); }
+    let raw = "", big = false;
+    req.on("data", (c) => { raw += c; if (raw.length > 60000) { big = true; req.destroy(); } });
+    req.on("end", () => {
+      if (big) return;
+      let b; try { b = JSON.parse(raw); } catch (e) { return send(res, 400, "text/plain", "json"); }
+      if (!b || !Array.isArray(b.messages) || !b.messages.length || b.messages.length > 40) return send(res, 400, "text/plain", "messages");
+      const msgs = b.messages.map((m) => ({ role: ["system", "user", "assistant"].includes(m && m.role) ? m.role : "user", content: String((m && m.content) || "").slice(0, 8000) }));
+      const stream = b.stream === true;
+      const mt = Math.max(1, Math.min(CHAT_MAXTOK, +b.max_tokens || CHAT_MAXTOK));
+      const payload = Buffer.from(JSON.stringify({ model: CHAT_MODEL, messages: msgs, max_tokens: mt, stream }));
+      chatDay.n++;
+      const up = https.request({ host: "api.cloudflare.com", path: "/client/v4/accounts/" + CF_ACCT + "/ai/v1/chat/completions", method: "POST", headers: { "content-type": "application/json", authorization: "Bearer " + CF_TOKEN, "content-length": payload.length }, timeout: 60000 }, (r) => {
+        res.writeHead(r.statusCode === 200 ? 200 : 502, Object.assign({ "Content-Type": stream ? "text/event-stream; charset=utf-8" : "application/json; charset=utf-8", "Cache-Control": "no-cache", "X-Accel-Buffering": "no" }, res.getHeaders()));
+        r.pipe(res);
+      });
+      up.on("timeout", () => up.destroy(new Error("timeout")));
+      up.on("error", () => { if (!res.headersSent) send(res, 502, "text/plain", "chat upstream"); else res.end(); });
+      up.write(payload); up.end();
+    });
+    return;
+  }
   if (req.method === "OPTIONS") return send(res, 204, "text/plain", "");
   if (req.url === "/health") return send(res, 200, "text/plain", "ok");
   if (req.url === "/stats-proxy" && APP && req.headers["x-popi"] === APP) return send(res, 200, "application/json", JSON.stringify(Object.assign({ cache: cache.size, active, queued: waitq.length }, stat)));
