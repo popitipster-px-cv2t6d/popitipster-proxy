@@ -40,7 +40,8 @@ const ROUTES = [
   { re: new RegExp("^/api/v2/events/" + num + "/(odds|stats)/$"), ttl: 300 },
   { re: new RegExp("^/api/v2/events/\\?team_id=" + num + "&status=finished&limit=\\d{1,3}$"), ttl: 600 },
   { re: new RegExp("^/api/v2/events/\\?league_id=" + num + "&status=finished&limit=\\d{1,3}$"), ttl: 600 },
-  { re: new RegExp("^/api/v2/teams/" + num + "/squad/$"), ttl: 1800 },
+  { re: new RegExp("^/api/v2/teams/" + num + "/squad/$"), ttl: 300 },
+  { re: new RegExp("^/api/v2/events/" + num + "/lineups/$"), ttl: 120 },
   { re: new RegExp("^/api/v2/players/" + num + "/stats/\\?league_id=\\d{0,9}(&[a-z_]+=[A-Za-z0-9_.-]{0,20})*$"), ttl: 1800 },
   { re: new RegExp("^/basketball/api/v2/events/\\?league=2&status=(finished|scheduled)&date_from=[0-9-]{10}(&date_to=[0-9-]{10})?&limit=\\d{1,3}(&offset=\\d{1,4})?$"), ttl: 600 },
   { re: new RegExp("^/basketball/api/v2/predictions/\\?league=2&limit=\\d{1,3}$"), ttl: 600 },
@@ -308,6 +309,31 @@ http.createServer(async (req, res) => {
       return send(res, 200, "application/json", body, { "X-Cache": "MISS" });
     } catch (err) {
       if (goalCache) return send(res, 200, "application/json", goalCache.body, { "X-Cache": "STALE" });
+      return send(res, 502, "text/plain", "upstream: " + err.message);
+    }
+  }
+  // v60: CSV de football-data.co.uk (gratis, sin CORS). Solo ligas fijas, solo lectura, cache 6 h. Aditivo.
+  const fdm = req.url.match(/^\/v60\/fd\/(E0|E1|E2|E3|EC|SC0|SC1|D1|D2|I1|I2|SP1|SP2|F1|F2|N1|B1|P1|T1|G1)$/);
+  if (fdm) {
+    if (!APP || req.headers["x-popi"] !== APP) return send(res, 403, "text/plain", "no");
+    if (req.headers.origin && !OK_ORIGIN.test(req.headers.origin)) return send(res, 403, "text/plain", "no");
+    const key = req.url, c0 = cache.get(key);
+    if (c0 && Date.now() - c0.t < 21600 * 1000) { stat.hit++; return send(res, 200, "text/csv; charset=utf-8", c0.body, { "X-Cache": "HIT" }); }
+    const nd = new Date(), yy = nd.getUTCFullYear() % 100, ss = (nd.getUTCMonth() >= 6 ? yy : yy - 1), season = ("0" + ss).slice(-2) + ("0" + (ss + 1)).slice(-2);
+    const getCsv = (se) => fetchShared("fd" + se + fdm[1], () => new Promise((ok, ko) => {
+      const rq = https.request({ host: "football-data.co.uk", path: "/mmz4281/" + se + "/" + fdm[1] + ".csv", method: "GET", headers: { "User-Agent": "POPITIPSTER-proxy/1.0" }, timeout: 15000 }, (r) => {
+        const ch = []; r.on("data", (d) => ch.push(d)); r.on("end", () => ok({ code: r.statusCode, body: Buffer.concat(ch) }));
+      });
+      rq.on("timeout", () => rq.destroy(new Error("timeout"))); rq.on("error", ko); rq.end();
+    }));
+    try {
+      let r = await getCsv(season);
+      if (r.code !== 200 || r.body.length < 200) { const prev = ("0" + ((ss + 99) % 100)).slice(-2) + ("0" + ss).slice(-2); if (r.code === 404) r = await getCsv(prev); }
+      if (r.code !== 200 || r.body.length < 200) { if (c0) return send(res, 200, "text/csv; charset=utf-8", c0.body, { "X-Cache": "STALE" }); return send(res, 502, "text/plain", "fuente: " + r.code); }
+      setCache(key, { t: Date.now(), ttl: 21600, code: 200, type: "text/csv", body: r.body });
+      return send(res, 200, "text/csv; charset=utf-8", r.body, { "X-Cache": "MISS" });
+    } catch (err) {
+      if (c0) return send(res, 200, "text/csv; charset=utf-8", c0.body, { "X-Cache": "STALE" });
       return send(res, 502, "text/plain", "upstream: " + err.message);
     }
   }
